@@ -580,8 +580,10 @@ class GlobalSystemThreshold():
       outer = scipy.sparse.lil_matrix((Nr, Nr,))
       outer[:,0] = 3 * node.m0 / node.R0 * node.H[:,self.data_slice["mass"]]
       # Compute operator q -> m_equilibrium, with the form m_eq = H_mod @ q + k_mod
+      # H_mod = scipy.sparse.linalg.spsolve_triangular(
+      #   scipy.sparse.eye(Nr, Nr) - outer, node.H.todense(), lower=True)
       H_mod = scipy.sparse.linalg.spsolve_triangular(
-        scipy.sparse.eye(Nr, Nr) - outer, node.H.todense(), lower=True)
+        scipy.sparse.eye(Nr, Nr) - outer, node.H.toarray(), lower=True)    
       # Compute modified k
       node.k_mod =  scipy.sparse.linalg.spsolve_triangular(
         scipy.sparse.eye(Nr, Nr) - outer, node.k, lower=True)
@@ -1130,7 +1132,8 @@ class GlobalSystemThreshold():
     ''' Post-process system '''
 
     # Compute eigensystem of L
-    eig_result = np.linalg.eig((L).todense())
+    #eig_result = np.linalg.eig((L).todense())
+    eig_result = np.linalg.eig((L).toarray())
     # Filter out imaginary noise
     try:
       L_eigval = eig_result.eigenvalues # np.real_if_close(eig_result.eigenvalues)
@@ -1158,8 +1161,9 @@ class GlobalSystemThreshold():
 
   @staticmethod
   def matshow(L):
-    ''' Wrapper for matshow '''
-    return plt.matshow(np.log10(np.abs(L).todense()), cmap=plt.cm.Blues)
+    ''' Wrapper for matshow ''' 
+    #return plt.matshow(np.log10(np.abs(L).todense()), cmap=plt.cm.Blues)
+    return plt.matshow(np.log10(np.abs(L).toarray()), cmap=plt.cm.Blues)
 
   @staticmethod
   def eigshow(eig, t_d, t_b):

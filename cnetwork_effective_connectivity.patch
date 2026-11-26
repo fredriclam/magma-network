@@ -1,0 +1,56 @@
+--- a/cnetwork.py
++++ b/cnetwork.py
+@@ -1,6 +1,7 @@
+ import numpy as np
+ import scipy
+ import scipy.sparse
++import scipy.sparse.csgraph
+ import scipy.sparse.linalg
+ import scipy.spatial
+ import matplotlib
+@@ -1838,22 +1839,31 @@
+         if Y_avg.nnz == 0:
+           # No edges, zero connectivity 
+           continue
++        # Connected components of the (symmetric) conductance graph
++        W = Y_avg.toarray() if scipy.sparse.issparse(Y_avg) else np.asarray(Y_avg)
++        W = np.where(W > 1e-9 * W.max(), W, 0.0)
++        _, labels = scipy.sparse.csgraph.connected_components(
++          scipy.sparse.csr_matrix(W), directed=False)
++        out = self.num_blocks - 1
+         # Check node 0 is connected to node -1
+-        G = nx.Graph(Y_avg)
+-        if not nx.has_path(G, 0, self.num_blocks-1):
++        if labels[0] != labels[out]:
+           continue
+-        # Construct s-t test vector
+-        chi = np.zeros(Y_avg.shape[0],)
+-        if num_inj == 1:
+-          chi[[0, -1]] = [1.0, -1.0]
+-        else:
+-          chi[np.arange(0, num_inj)] = 1.0/num_inj
+-          chi[-1] = -1.0
+-        # Compute effective conductivity using conjugate gradient for PSD matrix
+-        v, exit_code = scipy.sparse.linalg.cg(nx.laplacian_matrix(G), chi)
+-        if exit_code != 0:
+-          raise ValueError(f"scipy.sparse.linalg.cg terminated with unsuccessful exit code {exit_code}.")
+-        st_resistance = np.dot(chi, v)
++        # Injection nodes connected to the outlet share the injected flux; nodes in
++        # other components cannot carry flux to the outlet (including them makes
++        # L v = chi inconsistent, which is what made CG fail with exit code 10*N).
++        inj = np.arange(0, num_inj)
++        inj = inj[labels[inj] == labels[out]]
++        nodes = np.where(labels == labels[out])[0]
++        Wc = W[np.ix_(nodes, nodes)]
++        L = np.diag(Wc.sum(axis=1)) - Wc
++        chi = np.zeros(nodes.size)
++        chi[np.searchsorted(nodes, inj)] = 1.0 / inj.size
++        k_out = np.searchsorted(nodes, out)
++        chi[k_out] = -1.0
++        # Ground the outlet and solve the (SPD) reduced system directly
++        keep = np.arange(nodes.size) != k_out
++        v = np.linalg.solve(L[np.ix_(keep, keep)], chi[keep])
++        st_resistance = np.dot(chi[keep], v)
+         # Save effective conductivity at time t to output vector
+         effective_cond[i] = 1.0 / st_resistance
+ 

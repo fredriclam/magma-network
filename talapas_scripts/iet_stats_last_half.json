@@ -1,0 +1,32 @@
+{
+  "elastic": {
+    "n_eruptions": 910.0,
+    "iet_mean_yr": 17.430694151115922,
+    "iet_median_yr": 17.688014493982337,
+    "iet_std_yr": 0.5522598021748673,
+    "iet_cv": 0.031683178959313635,
+    "iet_p05_yr": 16.83001379091984,
+    "iet_p95_yr": 18.54601519704738,
+    "mass_mean_1e9kg": 1.3741245186931714,
+    "pulses_mean": 1.0,
+    "erupted_over_injected": 1.000364731745479,
+    "stored_over_injected": -0.00036473177527583553,
+    "first_eruption_yr": 1960.8616067770613,
+    "overshoot": 0.026597679889748482
+  },
+  "viscoelastic": {
+    "n_eruptions": 708.0,
+    "iet_mean_yr": 22.41182600269476,
+    "iet_median_yr": 22.242018225642823,
+    "iet_std_yr": 1.6402752499681663,
+    "iet_cv": 0.07318793434193815,
+    "iet_p05_yr": 19.404015900117155,
+    "iet_p95_yr": 24.882020388922683,
+    "mass_mean_1e9kg": 1.377370775326583,
+    "pulses_mean": 1.0,
+    "erupted_over_injected": 0.7801444309202021,
+    "stored_over_injected": 0.2198555690499861,
+    "first_eruption_yr": 2233.1118298654283,
+    "overshoot": 0.030084193518712832
+  }
+}
