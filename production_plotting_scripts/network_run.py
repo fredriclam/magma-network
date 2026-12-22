@@ -48,6 +48,13 @@ parser.add_argument("--restart-years", type=float, default=25000,
 parser.add_argument("--span-years", type=float, default=None,
                     help="with --restart-from: simulated duration after the restart (yr); "
                          "default runs to --t-final")
+parser.add_argument("--td-min", type=float, default=1e11,
+                    help="viscoelastic case: shear Maxwell time of the lower crust (s)")
+parser.add_argument("--td-max", type=float, default=1e15,
+                    help="shear Maxwell time of the upper (effectively elastic) crust (s)")
+parser.add_argument("--td-cutoff-km", type=float, default=-20.0,
+                    help="viscoelastic case: depth (km, negative) of the lower/upper crust transition")
+parser.add_argument("--td-width-km", type=float, default=1.0, help="width of the transition (km)")
 parser.add_argument("--recharge", choices=["constant", "lognormal"], default="constant",
                     help="melt recharge history of the injection layer")
 parser.add_argument("--lognormal-median", type=float, default=2e11,
@@ -72,7 +79,11 @@ parser.add_argument("--no-figures", action="store_true")
 parser.add_argument("--no-synthesis", action="store_true")
 parser.add_argument("--save-state-every", type=int, default=0,
                     help="also save the full model state every N steps (0 = only segment ends)")
-parser.add_argument("--inj-rule", choices=["node0", "any"], default="node0")
+parser.add_argument("--conductance-rule", "--inj-rule", dest="inj_rule", default="independent",
+                    choices=["combined", "independent", "connected", "node0", "single0"],
+                    help="multi-inlet effective conductance: independent (mean of inlet-to-outlet "
+                         "conductances; default), combined (1/n flux at every inlet, zero if "
+                         "any inlet is disconnected), connected (1/k over connected inlets), node0 (legacy), single0 (chamber 0 only, as older runs)")
 parser.add_argument("--bin-years", type=float, default=1.0,
                     help="block length (yr) for saved block-averaged dike conductances; the analysis "
                          "script builds graph-averaged conductance for any window that is a multiple")
@@ -158,7 +169,8 @@ EVENT_GAP_YEARS = args.event_gap_years
 SPINUP_YEARS = args.spinup_years if args.spinup_years is not None else (
   T_START / seconds_per_year + 300 if RESTART_FILE else (2000 if QUICK_TEST else 5000))
 WINDOWS = (1, 10, 100)
-print(f"[{RUN_NAME}: {CASE} crust, {args.threshold} threshold {DPDX_CRIT:g}, {args.recharge} recharge] N_T = {N_T} steps, dt = {(t_final-T_START)/(N_T-1)/seconds_per_year:.4f} yr, "
+print(f"[{RUN_NAME}: {CASE} crust (lower-crust t_d {args.td_min:.0e} s below {args.td_cutoff_km:g} km), "
+      f"{args.threshold} threshold {DPDX_CRIT:g} (ramp {args.dpdx_threshold_scale:g}), {args.recharge} recharge] N_T = {N_T} steps, dt = {(t_final-T_START)/(N_T-1)/seconds_per_year:.4f} yr, "
       f"{-(-(N_T-1)//SEG_STEPS)} segments of <= {SEG_STEPS} steps, output in {os.getcwd()}")
 
 # ---------------- model setup ----------------
@@ -211,7 +223,8 @@ list_nodes = [cnetwork.MagmaChamber(x=x, y=y, z=z, p_setting=None,
               for (x, y, z, V) in zip(x_nodes, y_nodes, z_nodes, V_nodes)]
 
 # Crustal Maxwell time: sigmoid from 1e11 s (deep) to 1e15 s (shallow) around z = -20 km
-def t_d_curve(z, z_center=-20000, z_width=1000, a_min=1e11, a_max=1e15):
+def t_d_curve(z, z_center=args.td_cutoff_km * 1e3, z_width=args.td_width_km * 1e3,
+              a_min=args.td_min, a_max=args.td_max):
   return a_min + 0.5 * (a_max - a_min) * (1 + np.tanh(0.5 * (z - z_center) / z_width))
 
 for node in list_nodes:
@@ -268,33 +281,55 @@ INJ_NODES = np.where(z_nodes <= injection_z_max)[0]     # fed chambers (deepest 
 OUT_NODE = global_sys.num_blocks - 1                    # eruptible chamber
 print(f"{len(INJ_NODES)} injection chambers {INJ_NODES.tolist()}, outlet chamber {OUT_NODE}, dt = {dt/seconds_per_year:.2f} yr")
 # ---------------- effective conductance ----------------
-def effective_conductance(W, inj=None, out=None):
-  """s-t effective conductance of the symmetric weighted graph W (see markdown above)."""
-  inj = INJ_NODES if inj is None else inj
+def effective_conductance(W, inj=None, out=None, rule=None):
+  """Effective conductance between the injection chambers and the eruptible chamber for the
+  symmetric conductance matrix W. With several inlets the generalization is a choice (rule):
+    "combined"    (default) unit flux enters with 1/n at each of the n inlets (the model's uniform
+                  injection); zero if any inlet is disconnected from the outlet (a prescribed flux
+                  into a disconnected inlet means infinite resistance).
+    "independent" mean over the n inlets of the individual inlet-to-outlet conductances
+                  (disconnected inlets contribute 0).
+    "connected"   like "combined" but renormalized over the k <= n inlets connected to the
+                  outlet (1/k each); not standard, kept for comparison.
+    "node0"       legacy: "connected", but zero unless chamber 0 reaches the outlet.
+    "single0"     single inlet: chamber inj[0] to outlet only (the definition used by older runs
+                  with num_inj = 1).
+  The problem is solved on the outlet's connected component with the outlet grounded, by a direct
+  solve of the reduced (SPD) Laplacian; R_combined = chi^T L_r^{-1} chi, R_i = (L_r^{-1})_ii."""
+  inj = INJ_NODES if inj is None else np.asarray(inj)
   out = OUT_NODE if out is None else out
-  # Drop round-off residue from the running window sums (closed dikes have Y = 0 exactly)
+  rule = INJ_RULE if rule is None else rule
+  if rule == "single0":
+    inj, rule = inj[:1], "combined"
+  # drop round-off residue (closed dikes have exactly zero conductance)
   W = np.where(W > 1e-9 * W.max(), W, 0.0) if W.max() > 0 else W
   if not W.any():
     return 0.0
   _, labels = scipy.sparse.csgraph.connected_components(scipy.sparse.csr_matrix(W), directed=False)
-  if INJ_RULE == "node0" and labels[inj[0]] != labels[out]:
+  conn = labels[inj] == labels[out]
+  if not conn.any():
     return 0.0
-  inj_c = inj[labels[inj] == labels[out]]
-  if inj_c.size == 0:
+  if rule == "combined" and not conn.all():
+    return 0.0
+  if rule == "node0" and not conn[0]:
     return 0.0
   nodes = np.where(labels == labels[out])[0]
   Wc = W[np.ix_(nodes, nodes)]
   L = np.diag(Wc.sum(axis=1)) - Wc
-  chi = np.zeros(nodes.size)
-  chi[np.searchsorted(nodes, inj_c)] = 1.0 / inj_c.size
-  k_out = np.searchsorted(nodes, out)
-  chi[k_out] = -1.0
-  keep = np.arange(nodes.size) != k_out
+  keep = nodes != out
+  Lr = L[np.ix_(keep, keep)]
   try:
-    v = np.linalg.solve(L[np.ix_(keep, keep)], chi[keep])
+    Linv = np.linalg.inv(Lr)
   except np.linalg.LinAlgError:
-    v = np.linalg.lstsq(L[np.ix_(keep, keep)], chi[keep], rcond=None)[0]
-  return 1.0 / np.dot(chi[keep], v)
+    Linv = np.linalg.pinv(Lr)
+  red = np.flatnonzero(keep)                                  # reduced index -> component index
+  pos = {int(nodes[r]): k for k, r in enumerate(red)}         # global node -> reduced index
+  ii = np.array([pos[int(i)] for i in inj[conn]])
+  if rule == "independent":
+    return float(np.sum(1.0 / np.diag(Linv)[ii]) / inj.size)
+  return float(1.0 / (Linv[np.ix_(ii, ii)].sum() / ii.size**2))
+
+
 # ---------------- simulation (segmented) or load ----------------
 if not args.plot_only:
   n_nodes = global_sys.num_blocks
@@ -305,6 +340,14 @@ if not args.plot_only:
   def seg_file(s):
     return f"{DATA_PREFIX}_seg{s:03d}.npz"
 
+  # physical/numerical settings that must match for a saved segment to be reused on resume
+  RUN_FINGERPRINT = json.dumps(dict(
+    case=CASE, td_min=args.td_min, td_max=args.td_max, td_cutoff_km=args.td_cutoff_km,
+    td_width_km=args.td_width_km, threshold=args.threshold, dpdx_crit=DPDX_CRIT,
+    dpdx_threshold_scale=args.dpdx_threshold_scale, recharge=args.recharge,
+    lognormal=[args.lognormal_median, args.lognormal_sigma, args.lognormal_tnorm],
+    nr=args.nr, dt=float(dt), t_final=float(t_final), seg_steps=SEG_STEPS), sort_keys=True)
+
   q_state = global_sys.q0.copy() if Q_START is None else Q_START.copy()
   BIN_STEPS = max(1, int(round(args.bin_years * seconds_per_year / dt)))   # steps per conductance block
   IU = np.triu_indices(n_nodes, 1)                                        # edge list (upper triangle)
@@ -313,6 +356,12 @@ if not args.plot_only:
     i0, i1 = seg_bounds[s], seg_bounds[s + 1]
     if RESUME and os.path.exists(seg_file(s)):
       with np.load(seg_file(s)) as f:
+        saved = str(f["fingerprint"]) if "fingerprint" in f.files else None
+        if saved != RUN_FINGERPRINT:
+          sys.exit(f"ERROR: {seg_file(s)} in {os.getcwd()} was made with different settings than this "
+                   f"run, so it cannot be resumed.\n  saved:   {saved}\n  current: {RUN_FINGERPRINT}\n"
+                   f"Move or delete the old segment files (or use a new --outdir / --name), or pass "
+                   f"--no-resume to recompute all segments.")
         q_state = f["q_end"].reshape(-1, 1)
         Y_tail = f["Y_tail"]
       print(f"segment {s+1}/{n_seg}: loaded")
@@ -362,7 +411,8 @@ if not args.plot_only:
       state_extra = {}
     np.savez(seg_file(s), i0=i0, i1=i1, t=t_seg[rows], m=m_seg[rows], p=p_seg[rows],
              me=me_seg[rows], Y_sum=Y_sum, Y_max=Y_max_seg, traffic=traffic,
-             q_end=q_state, Y_tail=Y_tail, wall_s=time.time() - seg_wall0, **cond, **state_extra)
+             q_end=q_state, Y_tail=Y_tail, wall_s=time.time() - seg_wall0,
+             fingerprint=RUN_FINGERPRINT, **cond, **state_extra)
     del q_out, Y_new, Y_buf
     print(f"segment {s+1}/{n_seg}: steps {i0}-{i1}, t = {t_seg[-1]/seconds_per_year:,.0f} yr, "
           f"erupted in segment {me_seg[-1]:.3e} kg", flush=True)
@@ -463,8 +513,9 @@ print(f"{m_erupt_indices.size} eruption steps; Y_ref = {Y_ref:.3e}")
 # store the injected-mass history with the reduced output (used by the analysis scripts)
 with np.load(f"{DATA_PREFIX}_reduced.npz") as _f:
   _red = {k: _f[k] for k in _f.files}
-if "m_injected" not in _red:
-  _red.update(m_injected=m_injected, inj_rate_total=inj_rate_total)
+if "m_injected" not in _red or "p_ref0" not in _red:
+  _red.update(m_injected=m_injected, inj_rate_total=inj_rate_total,
+              p_ref0=np.asarray(global_sys.pressure(global_sys.q0)).ravel())
   np.savez_compressed(f"{DATA_PREFIX}_reduced.npz", **_red)
 del _red
 # ---------------- eruption statistics ----------------
@@ -526,122 +577,133 @@ fig.suptitle(f"{RUN_NAME}: {eruption_stats['n_events']} eruptions after {SPINUP_
 plt.savefig(f"{FIG_NAME}_eruption_stats.png", dpi=200)
 plt.close(fig)
 # ---------------- summary figure ----------------
+# The multipanel figure is made by network_analysis.py (identical for every run); it is called here
+# for this run. Falls back to the built-in (legacy) figure if network_analysis.py is not found.
+traffic_scale = np.sqrt(total_traffic / total_traffic[total_traffic > 0].min())
+_, _, t_avg_range_100, effective_cond_100 = connectivity_output[2]
 if not args.no_figures:
-  """ Combined summary figure """
+  _ana = os.path.join(os.path.abspath(args.repo), "network_analysis.py")
+  if os.path.exists(_ana):
+    _cmd = [sys.executable, _ana, "--run", f"{RUN_NAME}={os.getcwd()}", "--coords", coords_path,
+            "--fig-dir", os.getcwd(), "--conductance-rule", INJ_RULE]
+    print("summary figure:", " ".join(_cmd))
+    _res = subprocess.run(_cmd, capture_output=True, text=True)
+    print(_res.stdout[-3000:])
+    if _res.returncode != 0:
+      print("network_analysis.py failed:\n" + _res.stderr[-3000:])
+  else:
+    """ Combined summary figure """
 
-  # Options
-  HIGHLIGHT_NODES = [24, 27, 25, 23, 26, 4]   # chambers shown in panel E (plus the eruptible one)
-  ZOOM_YEARS = (4596, 4702)                   # time window of panel E (years); moved to the
-                                              # end of the run if the run is shorter
-  ERUPT_BAR_KGS = None                        # panel E erupted-rate scale bar (kg/s); None = auto
-  MAIN_XLIM_YEARS = 10000                     # panel A time range (years)
-  CONTOUR_STRIDE_YEARS = 2100                 # time between mass contours in panel C (years)
-  MASS_YLIM = None                            # panel A mass axis top (1e12 kg); None = automatic
-                                              # (the original viscoelastic figure used 0.6)
-  CONTOUR_XLIM = 4000                         # panel C mass axis (1e9 kg)
+    # Options
+    HIGHLIGHT_NODES = [24, 27, 25, 23, 26, 4]   # chambers shown in panel E (plus the eruptible one)
+    ZOOM_YEARS = (4596, 4702)                   # time window of panel E (years); moved to the
+                                                # end of the run if the run is shorter
+    ERUPT_BAR_KGS = None                        # panel E erupted-rate scale bar (kg/s); None = auto
+    MAIN_XLIM_YEARS = 10000                     # panel A time range (years)
+    CONTOUR_STRIDE_YEARS = 2100                 # time between mass contours in panel C (years)
+    MASS_YLIM = None                            # panel A mass axis top (1e12 kg); None = automatic
+                                                # (the original viscoelastic figure used 0.6)
+    CONTOUR_XLIM = 4000                         # panel C mass axis (1e9 kg)
 
-  layout = [['A', 'A'],
-            ['B', 'C'],
-            ['B', 'E']]
-  fig, axes = plt.subplot_mosaic(layout, figsize=(7.5, 8.5), dpi=200,
-    gridspec_kw={'height_ratios': [2, 1.2, 1.5], 'wspace': 0.38, 'hspace': 0.4})
-  ax_main, ax_net, ax_contours, ax_zoom = axes["A"], axes["B"], axes["C"], axes["E"]
+    layout = [['A', 'A'],
+              ['B', 'C'],
+              ['B', 'E']]
+    fig, axes = plt.subplot_mosaic(layout, figsize=(7.5, 8.5), dpi=200,
+      gridspec_kw={'height_ratios': [2, 1.2, 1.5], 'wspace': 0.38, 'hspace': 0.4})
+    ax_main, ax_net, ax_contours, ax_zoom = axes["A"], axes["B"], axes["C"], axes["E"]
 
-  """ A: effective conductance and stored/erupted mass """
-  _, _, t_avg_range_100, effective_cond_100 = connectivity_output[2]
-  ax_main.plot(t_vec / seconds_per_year, effective_cond / Y_ref, color=[0.8, 0.8, 0.8], zorder=-11)
-  ax_main.plot(t_avg_range_100 / seconds_per_year, effective_cond_100 / Y_ref, color='k')
-  ax_main.set_ylabel("Effective conductance, normalized", fontsize=9)
-  ax_main.set_xlabel("Time (years)", fontsize=10)
-  xlim_years = min(MAIN_XLIM_YEARS, t_vec[-1] / seconds_per_year)
-  ax_main.set_xlim(0, xlim_years)
-  ax_main.set_ylim(bottom=0)
-  ax_main2x = ax_main.secondary_xaxis("top", functions=(
-    lambda yr: yr * seconds_per_year / 1e9, lambda s: s * 1e9 / seconds_per_year))
-  ax_main2x.set_xlabel("Time ($10^9$ s)")
+    """ A: effective conductance and stored/erupted mass """
+    _, _, t_avg_range_100, effective_cond_100 = connectivity_output[2]
+    ax_main.plot(t_vec / seconds_per_year, effective_cond / Y_ref, color=[0.8, 0.8, 0.8], zorder=-11)
+    ax_main.plot(t_avg_range_100 / seconds_per_year, effective_cond_100 / Y_ref, color='k')
+    ax_main.set_ylabel("Effective conductance, normalized", fontsize=9)
+    ax_main.set_xlabel("Time (years)", fontsize=10)
+    xlim_years = min(MAIN_XLIM_YEARS, t_vec[-1] / seconds_per_year)
+    ax_main.set_xlim(0, xlim_years)
+    ax_main.set_ylim(bottom=0)
+    ax_main2x = ax_main.secondary_xaxis("top", functions=(
+      lambda yr: yr * seconds_per_year / 1e9, lambda s: s * 1e9 / seconds_per_year))
+    ax_main2x.set_xlabel("Time ($10^9$ s)")
 
-  ax_main2 = ax_main.twinx()
-  ax_main2.plot(t_vec / seconds_per_year, delta_m / 1e12, 'b', label="Stored")
-  line_handle, = ax_main2.plot(t_vec / seconds_per_year, m_erupted_out / 1e12, 'r', label="Erupted")
-  in_window = t_vec / seconds_per_year <= xlim_years
-  mass_top = MASS_YLIM if MASS_YLIM is not None else 1.1 * max(
-    delta_m[in_window].max(), m_erupted_out[in_window].max()) / 1e12
-  ax_main2.set_ylim(0, mass_top)
-  ax_main2.set_ylabel(r"Mass magma ($10^{12}$ kg)", fontsize=10)
-  ax_main2.legend(fontsize=10, loc="upper right", framealpha=1.0)
-  ax_main2.yaxis.label.set_color(line_handle.get_color())
-  ax_main2.spines["right"].set_edgecolor(line_handle.get_color())
-  ax_main2.tick_params(axis='y', colors=line_handle.get_color())
+    ax_main2 = ax_main.twinx()
+    ax_main2.plot(t_vec / seconds_per_year, delta_m / 1e12, 'b', label="Stored")
+    line_handle, = ax_main2.plot(t_vec / seconds_per_year, m_erupted_out / 1e12, 'r', label="Erupted")
+    in_window = t_vec / seconds_per_year <= xlim_years
+    mass_top = MASS_YLIM if MASS_YLIM is not None else 1.1 * max(
+      delta_m[in_window].max(), m_erupted_out[in_window].max()) / 1e12
+    ax_main2.set_ylim(0, mass_top)
+    ax_main2.set_ylabel(r"Mass magma ($10^{12}$ kg)", fontsize=10)
+    ax_main2.legend(fontsize=10, loc="upper right", framealpha=1.0)
+    ax_main2.yaxis.label.set_color(line_handle.get_color())
+    ax_main2.spines["right"].set_edgecolor(line_handle.get_color())
+    ax_main2.tick_params(axis='y', colors=line_handle.get_color())
 
-  """ B: network graph """
-  traffic_scale = np.sqrt(total_traffic / total_traffic[total_traffic > 0].min())
-  nx.draw_networkx_edges(G, pos, edge_color=edge_colors, ax=ax_net)
-  nx.draw_networkx_nodes(G, pos, node_color=depth_colors, node_size=20, linewidths=1,
-                         edgecolors="k", ax=ax_net)
-  nx.draw_networkx_nodes(G, pos, node_color=[0, 0, 0, 0], node_size=20 * traffic_scale,
-                         edgecolors='red', linewidths=0.5, ax=ax_net)
-  medium_colors = np.zeros((total_traffic.size, 4))
-  for ind in HIGHLIGHT_NODES:
-    medium_colors[ind, :] = depth_colors[ind]
-  medium_colors[OUT_NODE, :] = [0, 0, 0, 1]
-  nx.draw_networkx_nodes(G, pos, node_color=[0, 0, 0, 0], node_size=10 * traffic_scale,
-                         edgecolors=medium_colors, linewidths=3, ax=ax_net)
-  ax_net.annotate("red circle size", [6.5, -2], fontsize=8)
-  ax_net.annotate(r"    $\propto$ traffic", [6.5, -3.8], fontsize=8)
-  ax_net.set_ylim(-44, 4)
-  ax_net.set_xlabel("$x$ (km)")
-  ax_net.set_ylabel("$z$ (km)")
-  ax_net.tick_params(left=True, bottom=True, labelleft=True, labelbottom=True)
+    """ B: network graph """
+    traffic_scale = np.sqrt(total_traffic / total_traffic[total_traffic > 0].min())
+    nx.draw_networkx_edges(G, pos, edge_color=edge_colors, ax=ax_net)
+    nx.draw_networkx_nodes(G, pos, node_color=depth_colors, node_size=20, linewidths=1,
+                           edgecolors="k", ax=ax_net)
+    nx.draw_networkx_nodes(G, pos, node_color=[0, 0, 0, 0], node_size=20 * traffic_scale,
+                           edgecolors='red', linewidths=0.5, ax=ax_net)
+    medium_colors = np.zeros((total_traffic.size, 4))
+    for ind in HIGHLIGHT_NODES:
+      medium_colors[ind, :] = depth_colors[ind]
+    medium_colors[OUT_NODE, :] = [0, 0, 0, 1]
+    nx.draw_networkx_nodes(G, pos, node_color=[0, 0, 0, 0], node_size=10 * traffic_scale,
+                           edgecolors=medium_colors, linewidths=3, ax=ax_net)
+    ax_net.annotate("red circle size", [6.5, -2], fontsize=8)
+    ax_net.annotate(r"    $\propto$ traffic", [6.5, -3.8], fontsize=8)
+    ax_net.set_ylim(-44, 4)
+    ax_net.set_xlabel("$x$ (km)")
+    ax_net.set_ylabel("$z$ (km)")
+    ax_net.tick_params(left=True, bottom=True, labelleft=True, labelbottom=True)
 
-  """ C: mass transport contours """
-  stride = max(1, int(round(CONTOUR_STRIDE_YEARS * seconds_per_year / dt)))
-  ax_contours.plot(m_cdfs[::stride, :-1].T / 1e9, z_sample_mesh[:-1] / 1e3, color='k')
-  ax_contours.set_title(f"{stride * dt / seconds_per_year:.0f} years between each contour", fontsize=10)
-  ax_contours.set_xlim(0, CONTOUR_XLIM)
-  ax_contours.set_ylim(-41, 1)
-  ax_contours.set_xlabel("Mass transported ($10^{9}$ kg)")
-  ax_contours.set_ylabel("$z$ (km)")
+    """ C: mass transport contours """
+    stride = max(1, int(round(CONTOUR_STRIDE_YEARS * seconds_per_year / dt)))
+    ax_contours.plot(m_cdfs[::stride, :-1].T / 1e9, z_sample_mesh[:-1] / 1e3, color='k')
+    ax_contours.set_title(f"{stride * dt / seconds_per_year:.0f} years between each contour", fontsize=10)
+    ax_contours.set_xlim(0, CONTOUR_XLIM)
+    ax_contours.set_ylim(-41, 1)
+    ax_contours.set_xlabel("Mass transported ($10^{9}$ kg)")
+    ax_contours.set_ylabel("$z$ (km)")
 
-  """ E: chamber mass rates in a short window """
-  t_years = t_vec / seconds_per_year
-  if ZOOM_YEARS[1] > t_years[-1]:
-    ZOOM_YEARS = (t_years[-1] - (ZOOM_YEARS[1] - ZOOM_YEARS[0]), t_years[-1])
-  irange = np.where((t_years >= ZOOM_YEARS[0]) & (t_years <= ZOOM_YEARS[1]))[0]
-  scaling = 2e-4
-  for k in HIGHLIGHT_NODES:
-    ax_zoom.plot(t_years[irange[:-1]], np.diff(m_hist[irange, k]) / dt + scaling * z_nodes[k],
-                 '.-', c=depth_colors[k], linewidth=1)
-  erupt_rate = np.diff(m_erupted_out[irange]) / dt
-  if ERUPT_BAR_KGS is None:   # round scale so the tallest spike is ~3 bar heights at most
-    peak = max(erupt_rate.max(), 1e-12)
-    ERUPT_BAR_KGS = 10 ** np.ceil(np.log10(peak / 3.0))
-  erupt_scaling = 2.0 / ERUPT_BAR_KGS          # scale bar is 2 plot units tall
-  ax_zoom.plot(t_years[irange[:-1]],
-               erupt_scaling * np.diff(m_erupted_out[irange]) / dt - 0.5 * scaling * z_nodes[HIGHLIGHT_NODES[-1]],
-               '.-', c='k', zorder=-1, linewidth=2)
-  # scale bars (2 units tall: ERUPT_BAR_KGS erupted, 2 kg/s for chambers)
-  w = ZOOM_YEARS[1] - ZOOM_YEARS[0]
-  x_bar1, x_bar2 = ZOOM_YEARS[0] + 0.085 * w, ZOOM_YEARS[0] + 0.70 * w
-  ax_zoom.set_yticks([])
-  ax_zoom.plot([x_bar1, x_bar1], [1, 3], color='black', linewidth=2)
-  ax_zoom.text(x_bar1 + 0.02 * w, 1.35, f'{ERUPT_BAR_KGS:g} kg/s erupted', color='black', ha='left', va='bottom', fontsize=9)
-  ax_zoom.plot([x_bar2, x_bar2], [1, 3], color=depth_colors[HIGHLIGHT_NODES[2]], linewidth=1)
-  ax_zoom.text(x_bar2 + 0.02 * w, 1.35, '2 kg/s', color='black', ha='left', va='bottom', fontsize=9)
-  ax_zoom.set_xlabel("Time (years)", fontsize=10)
-  ax_zoom.set_ylabel("$dm_i/dt$ (kg/s)", fontsize=10)
+    """ E: chamber mass rates in a short window """
+    t_years = t_vec / seconds_per_year
+    if ZOOM_YEARS[1] > t_years[-1]:
+      ZOOM_YEARS = (t_years[-1] - (ZOOM_YEARS[1] - ZOOM_YEARS[0]), t_years[-1])
+    irange = np.where((t_years >= ZOOM_YEARS[0]) & (t_years <= ZOOM_YEARS[1]))[0]
+    scaling = 2e-4
+    for k in HIGHLIGHT_NODES:
+      ax_zoom.plot(t_years[irange[:-1]], np.diff(m_hist[irange, k]) / dt + scaling * z_nodes[k],
+                   '.-', c=depth_colors[k], linewidth=1)
+    erupt_rate = np.diff(m_erupted_out[irange]) / dt
+    if ERUPT_BAR_KGS is None:   # round scale so the tallest spike is ~3 bar heights at most
+      peak = max(erupt_rate.max(), 1e-12)
+      ERUPT_BAR_KGS = 10 ** np.ceil(np.log10(peak / 3.0))
+    erupt_scaling = 2.0 / ERUPT_BAR_KGS          # scale bar is 2 plot units tall
+    ax_zoom.plot(t_years[irange[:-1]],
+                 erupt_scaling * np.diff(m_erupted_out[irange]) / dt - 0.5 * scaling * z_nodes[HIGHLIGHT_NODES[-1]],
+                 '.-', c='k', zorder=-1, linewidth=2)
+    # scale bars (2 units tall: ERUPT_BAR_KGS erupted, 2 kg/s for chambers)
+    w = ZOOM_YEARS[1] - ZOOM_YEARS[0]
+    x_bar1, x_bar2 = ZOOM_YEARS[0] + 0.085 * w, ZOOM_YEARS[0] + 0.70 * w
+    ax_zoom.set_yticks([])
+    ax_zoom.plot([x_bar1, x_bar1], [1, 3], color='black', linewidth=2)
+    ax_zoom.text(x_bar1 + 0.02 * w, 1.35, f'{ERUPT_BAR_KGS:g} kg/s erupted', color='black', ha='left', va='bottom', fontsize=9)
+    ax_zoom.plot([x_bar2, x_bar2], [1, 3], color=depth_colors[HIGHLIGHT_NODES[2]], linewidth=1)
+    ax_zoom.text(x_bar2 + 0.02 * w, 1.35, '2 kg/s', color='black', ha='left', va='bottom', fontsize=9)
+    ax_zoom.set_xlabel("Time (years)", fontsize=10)
+    ax_zoom.set_ylabel("$dm_i/dt$ (kg/s)", fontsize=10)
 
-  try:
-    fig.set_layout_engine("tight")
-  except AttributeError:
-    fig.set_tight_layout(True)
+    try:
+      fig.set_layout_engine("tight")
+    except AttributeError:
+      fig.set_tight_layout(True)
 
-  plt.savefig(f"{FIG_NAME}.png", dpi=200)
-  plt.savefig(f"{FIG_NAME}.pdf")
-  plt.savefig(f"{FIG_NAME}.eps")
-  plt.close(fig)
-else:
-  traffic_scale = np.sqrt(total_traffic / total_traffic[total_traffic > 0].min())
-  _, _, t_avg_range_100, effective_cond_100 = connectivity_output[2]
+    plt.savefig(f"{FIG_NAME}.png", dpi=200)
+    plt.savefig(f"{FIG_NAME}.pdf")
+    plt.savefig(f"{FIG_NAME}.eps")
+    plt.close(fig)
 # ---------------- synthesis output ----------------
 if SAVE_SYNTHESIS:
   np.savez(
@@ -670,6 +732,7 @@ if SAVE_SYNTHESIS:
   )
 
 meta = dict(case=CASE, name=RUN_NAME, dpdx_threshold_scale=args.dpdx_threshold_scale,
+            td_min=args.td_min, td_max=args.td_max, td_cutoff_km=args.td_cutoff_km,
             restart_file=RESTART_FILE, t_start_s=T_START, threshold=args.threshold, dpdx_crit=DPDX_CRIT,
             recharge=args.recharge, args=vars(args), N_T=N_T, dt_s=float(dt), t_final_s=float(t_final),
             n_segments=int(-(-(N_T - 1) // SEG_STEPS)), tag=tag, data_prefix=DATA_PREFIX,

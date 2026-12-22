@@ -1,19 +1,19 @@
 #!/bin/bash
-# Talapas (University of Oregon): lognormal melt recharge network production run.
-# Recharge: truncated lognormal pulse (median 2e11 s, sigma 1, mean rate = constant rate over
-# [0, 1.5e12 s]) = the original lognormal run compressed in time by 2, ending at 1e12 s.
+# Talapas (University of Oregon): pressure-difference dike threshold network production run.
+# Dikes open when the pressure difference (incl. hydrostatic) exceeds 5 MPa (threshold=absdiff)
+# instead of a pressure gradient; constant recharge as in the viscoelastic run.
 # t_final = 1e12 s, dt = 0.066 yr (480,452 steps in 25 segments of 20,000).
 # Crust: viscoelastic, depth-dependent shear Maxwell time (1e11 s below ~-20 km to 1e15 s near
 # the surface), bulk Maxwell time 1e16 s; all other parameters as the viscoelastic run.
 #
 # 1. Set --account to your PIRG (Talapas requires an account and a partition).
 # 2. Submit from the directory containing network_run.py, cnetwork.py, graph_coordinates.npz:
-#      mkdir -p logs && sbatch talapas_network_lognormal.sbatch
+#      mkdir -p logs && sbatch talapas_network_pressure.sbatch
 #    Python from another env:   sbatch --export=ALL,PYTHON=/path/to/envs/x/bin/python ...
-#    Other timestep:           sbatch --export=ALL,DT_YEARS=0.132 talapas_network_lognormal.sbatch
-#    Group partition (condo):  sbatch --partition=<your_condo> talapas_network_lognormal.sbatch
+#    Other timestep:           sbatch --export=ALL,DT_YEARS=0.132 talapas_network_pressure.sbatch
+#    Group partition (condo):  sbatch --partition=<your_condo> talapas_network_pressure.sbatch
 #
-#SBATCH --job-name=magma-net-lognormal
+#SBATCH --job-name=magma-net-pressure
 #SBATCH --account=CHANGE_ME_PIRG          ### your PIRG
 #SBATCH --partition=compute               ### 1-day limit; use computelong (14 days) for longer runs
 #SBATCH --nodes=1
@@ -26,9 +26,12 @@
 #SBATCH --requeue                         ### safe: the run resumes from finished segments
 
 set -euo pipefail
-CASE=viscoelastic
-NAME=lognormal
-EXTRA_ARGS="--recharge lognormal"
+CASE=${CASE:-viscoelastic}              # viscoelastic or elastic crust
+TD_MIN=${TD_MIN:-1e11}                  # lower-crust shear Maxwell time (s); 3e10 = stronger creep
+TD_CUTOFF=${TD_CUTOFF:--20}             # lower/upper crust transition depth (km)
+NAME=${NAME:-pressure}                  # e.g. NAME=pressure_smooth
+THRESHOLD_SCALE=${THRESHOLD_SCALE:-0}   # smooth dike-opening ramp; 0 = sharp
+EXTRA_ARGS="--threshold absdiff --dpdx-crit 5e6 --dpdx-threshold-scale $THRESHOLD_SCALE --td-min $TD_MIN --td-cutoff-km $TD_CUTOFF"
 DT_YEARS=${DT_YEARS:-0.066}
 T_FINAL=${T_FINAL:-1e12}
 REPO=${REPO:-$SLURM_SUBMIT_DIR}

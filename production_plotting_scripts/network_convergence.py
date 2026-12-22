@@ -33,6 +33,8 @@ p.add_argument("--fig-dir", default=None, help="default: <base>/figures")
 p.add_argument("--transient-years", type=float, default=300, help="discarded after each restart")
 p.add_argument("--event-gap-years", type=float, default=1.0)
 p.add_argument("--pulse-node", type=int, default=4, help="chamber for the dike-pulsing diagnostic")
+p.add_argument("--short-fraction", type=float, default=0.9,
+               help="an IET shorter than this fraction of the median counts as 'short' (outlier)")
 args = p.parse_args()
 
 SPY = 365 * 24 * 3600
@@ -98,6 +100,11 @@ for rd in sorted(glob.glob(os.path.join(CONV, "*_dt*"))):
   runs[(case, thr, dt_yr)] = dict(
     iet=iet, d=d,
     stats=dict(n_eruptions=int(sel.sum()), iet_mean_yr=float(iet.mean()) if iet.size else np.nan,
+               iet_median_yr=float(np.median(iet)) if iet.size else np.nan,
+               iet_iqr_yr=float(np.subtract(*np.percentile(iet, [75, 25]))) if iet.size else np.nan,
+               iet_mad_yr=float(np.median(np.abs(iet - np.median(iet)))) if iet.size else np.nan,
+               n_short=int(np.sum(iet < args.short_fraction * np.median(iet))) if iet.size else 0,
+               frac_short=float(np.mean(iet < args.short_fraction * np.median(iet))) if iet.size else np.nan,
                iet_std_yr=float(iet.std()) if iet.size else np.nan,
                iet_cv=float(iet.std() / iet.mean()) if iet.size > 1 else np.nan,
                iet_p05_yr=float(np.percentile(iet, 5)) if iet.size else np.nan,
@@ -135,7 +142,8 @@ for (case, thr, dt), r in runs.items():
   r["stats"]["restart_vs_production_max_rel_diff"] = float(diff)
 
 # table
-keys = ["n_eruptions", "iet_mean_yr", "iet_std_yr", "iet_cv", "iet_p05_yr", "iet_p95_yr",
+keys = ["n_eruptions", "iet_mean_yr", "iet_median_yr", "iet_iqr_yr", "iet_mad_yr", "n_short",
+        "frac_short", "iet_std_yr", "iet_cv", "iet_p05_yr", "iet_p95_yr",
         "mass_mean_1e9kg", "pulses_mean", "erupted_over_injected", "ks_vs_finest", "ks_pvalue",
         "dike_flow_fraction", "dike_flow_episodes_per_yr"]
 for (case, thr) in sorted({(c, h) for c, h, _ in runs}):
@@ -158,8 +166,9 @@ with open(os.path.join(FIG_DIR, "convergence_stats.csv"), "w", newline="") as fh
     w.writerow([c, h, dt] + [r["stats"].get(k, "") for k in keys])
 
 # figure: IET CDFs per (case, threshold) + mean / std / episodes vs dt
-fig, axs = plt.subplot_mosaic([["es", "ef", "vs", "vf"], ["m", "m", "s", "s"], ["p", "p", "e", "e"]],
-                              figsize=(14, 10), dpi=150, layout="constrained")
+fig, axs = plt.subplot_mosaic([["es", "ef", "vs", "vf"], ["m", "m", "q", "q"], ["p", "p", "e", "e"],
+                               ["s", "s", "f", "f"]],
+                              figsize=(14, 13), dpi=150, layout="constrained")
 panel = {("elastic", "sharp"): "es", ("elastic", "smooth"): "ef",
          ("viscoelastic", "sharp"): "vs", ("viscoelastic", "smooth"): "vf"}
 dt_all = sorted({dt for _, _, dt in runs}, reverse=True)
@@ -182,11 +191,16 @@ for (c, h), (col, m, ls) in mk.items():
     continue
   S = [runs[(c, h, dt)]["stats"] for dt in dts]
   lab = f"{c}, {h}"
-  axs["m"].plot(dts, [s["iet_mean_yr"] for s in S], m + ls, color=col, label=lab)
+  axs["m"].plot(dts, [s["iet_mean_yr"] for s in S], m + ls, color=col, label=lab + " (mean)")
+  axs["m"].plot(dts, [s["iet_median_yr"] for s in S], m + ":", color=col, mfc="none", label=lab + " (median)")
+  axs["q"].plot(dts, [s["iet_iqr_yr"] for s in S], m + ls, color=col, label=lab)
+  axs["f"].plot(dts, [s["frac_short"] for s in S], m + ls, color=col, label=lab)
   axs["s"].plot(dts, [s["iet_std_yr"] for s in S], m + ls, color=col, label=lab)
   axs["p"].plot(dts, [s["erupted_over_injected"] for s in S], m + ls, color=col, label=lab)
   axs["e"].plot(dts, [s["dike_flow_episodes_per_yr"] for s in S], m + ls, color=col, label=lab)
-for name, ylab in [("m", "Mean IET (yr)"), ("s", "IET std (yr)"), ("p", "Erupted / injected"),
+for name, ylab in [("m", "Mean (solid) and median (dotted) IET (yr)"), ("q", "IET interquartile range (yr)"),
+                   ("s", "IET std (yr), outlier-sensitive"),
+                   ("f", f"Fraction of IETs < {args.short_fraction:g} x median"), ("p", "Erupted / injected"),
                    ("e", f"Chamber {args.pulse_node} dike-flow episodes per yr")]:
   axs[name].set(xscale="log", xlabel="dt (yr)", ylabel=ylab)
   axs[name].invert_xaxis()

@@ -31,6 +31,8 @@ p.add_argument("--event-gap-years", type=float, default=1.0,
 p.add_argument("--last-fraction", type=float, default=0.5, help="window for 'last' statistics")
 p.add_argument("--rolling-years", type=float, default=1000, help="window of the rolling IET median")
 p.add_argument("--p-erupt", type=float, default=5e6, help="eruption threshold (Pa), for the overshoot check")
+p.add_argument("--coords", default=None, help="graph_coordinates.npz (default <base>/graph_coordinates.npz)")
+p.add_argument("--rho", type=float, default=2500.0, help="magma density in the dike flux law")
 args = p.parse_args()
 
 SPY = 365 * 24 * 3600
@@ -59,7 +61,7 @@ def load_run(run_dir):
     raise FileNotFoundError(f"no *_reduced.npz in {run_dir}")
   prefix = files[-1][:-len("_reduced.npz")]
   with np.load(files[-1]) as f:
-    d = {k: f[k] for k in ("t_vec", "m_hist", "p_hist", "m_erupted_out") if k in f.files}
+    d = {k: f[k] for k in ("t_vec", "m_hist", "p_hist", "m_erupted_out", "Y_max", "p_ref0") if k in f.files}
     if "m_injected" in f.files:
       d["m_injected"] = f["m_injected"]
       d["inj_rate"] = f["inj_rate_total"]
@@ -72,6 +74,33 @@ def load_run(run_dir):
   if os.path.exists(prefix + "_meta.json"):
     d["meta"] = json.load(open(prefix + "_meta.json"))
   return d
+
+
+# reference single-dike conductance (one fully open 40-km dike), as in network_analysis.py
+_coords = np.load(args.coords or os.path.join(BASE, "graph_coordinates.npz"))
+_xyz = np.stack((_coords["x_coords"], 0 * _coords["x_coords"], _coords["z_coords"] - 40e3), axis=1)
+_dist = np.sqrt(((_xyz[:, None, :] - _xyz[None, :, :])**2).sum(-1))
+INJ = np.where(_xyz[:, 2] <= -40e3 + 0.001)[0]
+OUT = _xyz.shape[0] - 1
+
+
+def conductance_stats(d, i0):
+  """Flux-based effective conductance over [i0, end], normalized by one open 40-km dike:
+  C_Q / Y_ref = mean eruption rate / (rho Y_ref dp_bar), dp_bar = mean inlet - outlet overpressure.
+  Also dp* = injection rate / (rho Y_ref), and the elastic-steady-state expectation dp*/dp_bar."""
+  nan = float("nan")
+  if "Y_max" not in d:
+    return dict(cond_flux_norm=nan, dp_bar_MPa=nan, dp_star_MPa=nan, cond_expected_elastic=nan)
+  Y_ref = np.max(d["Y_max"] * _dist) / 40e3
+  p0 = d["p_ref0"] if "p_ref0" in d else d["p_hist"][0]
+  pt = d["p_hist"][i0:] - p0
+  dp_bar = np.mean(pt[:, INJ].mean(axis=1) - pt[:, OUT])
+  span = d["t_vec"][-1] - d["t_vec"][i0]
+  q_er = (d["m_erupted_out"][-1] - d["m_erupted_out"][i0]) / span
+  q_in = (d["m_injected"][-1] - d["m_injected"][i0]) / span
+  return dict(cond_flux_norm=float(q_er / (args.rho * Y_ref * dp_bar)) if dp_bar > 0 else nan,
+              dp_bar_MPa=float(dp_bar / 1e6), dp_star_MPa=float(q_in / (args.rho * Y_ref) / 1e6),
+              cond_expected_elastic=float(q_in / (args.rho * Y_ref * dp_bar)) if dp_bar > 0 else nan)
 
 
 def eruption_events(d):
@@ -107,6 +136,8 @@ def window_stats(d, t0_yr, t1_yr):
     iet_mean_yr=float(x.mean()) if x.size else nan,
     iet_median_yr=float(np.median(x)) if x.size else nan,
     iet_cv=float(x.std() / x.mean()) if x.size > 1 else nan,
+    iet_iqr_yr=float(np.subtract(*np.percentile(x, [75, 25]))) if x.size else nan,
+    frac_short=float(np.mean(x < 0.9 * np.median(x))) if x.size else nan,
     iet_p05_yr=float(np.percentile(x, 5)) if x.size else nan,
     iet_p95_yr=float(np.percentile(x, 95)) if x.size else nan,
     mass_mean_1e9kg=float(ev["mass"][sel].mean() / 1e9) if sel.any() else nan,
@@ -148,6 +179,8 @@ for label, run_dir in RUN_DIRS.items():
   }
   d["stats"]["last"]["first_eruption_yr"] = float(first)
   d["stats"]["last"]["overshoot"] = float(d["p_hist"][:, -1].max() / args.p_erupt - 1)
+  _i_half = np.searchsorted(d["t_vec"], (1 - args.last_fraction) * d["t_vec"][-1])
+  d["stats"]["last"].update(conductance_stats(d, _i_half))
   runs[label] = d
   print(f"{label:13s} {os.path.basename(d['prefix'])}: t_final {t_end:,.0f} yr, "
         f"{d['events']['t'].size} eruptions, first at {first:,.0f} yr")
